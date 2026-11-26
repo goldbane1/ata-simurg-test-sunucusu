@@ -37,6 +37,7 @@ BASLANGIC = time.time()
 
 # takim_numarasi -> takım durumu
 TAKIMLAR = {}
+SAHTE_RAKIPLER = {}
 KILITLENMELER = []
 KAMIKAZELER = []
 HSS_AKTIF = False
@@ -72,8 +73,21 @@ def ayarlari_yukle(yol):
     global AYAR
     with open(yol, encoding="utf-8") as f:
         AYAR = yaml.safe_load(f)
+    TAKIMLAR.clear()
     for t in AYAR["takimlar"]:
         TAKIMLAR[t["takim_numarasi"]] = yeni_takim_durumu(t["takim_numarasi"], t["kadi"])
+    SAHTE_RAKIPLER.clear()
+    for r in AYAR.get("sahte_rakipler", []):
+        no = int(r["takim_numarasi"])
+        SAHTE_RAKIPLER[no] = {
+            "takim_numarasi": no,
+            "yaricap_m": float(r.get("yaricap_m", 180)),
+            "hiz_ms": float(r.get("hiz_ms", 22)),
+            "irtifa_m": float(r.get("irtifa_m", 60)),
+            "faz_derece": float(r.get("faz_derece", 0)),
+            "saat_yonunde": bool(r.get("saat_yonunde", True)),
+            "aktif": bool(r.get("aktif", True)),
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -240,8 +254,9 @@ def konum_bilgileri(simdi):
             "iha_hizi": p["iha_hiz"],     # dokümanda cevaptaki ad "iha_hizi"
             "zaman_farki": int((simdi - t["son_telemetri_zamani"]) * 1000),
         })
-    for r in AYAR.get("sahte_rakipler", []):
-        liste.append(sahte_rakip_konumu(r, simdi))
+    for r in SAHTE_RAKIPLER.values():
+        if r.get("aktif", True):
+            liste.append(sahte_rakip_konumu(r, simdi))
     return liste
 
 
@@ -488,6 +503,80 @@ def hakem_hss():
     return jsonify({"aktif": HSS_AKTIF})
 
 
+@app.post("/api/hakem/rakipler/durum")
+@hakem_gerekli
+def hakem_rakip_durum():
+    p = request.get_json(silent=True) or {}
+    with KILIT:
+        if "tumu" in p:
+            yeni_durum = bool(p["tumu"])
+            for r in SAHTE_RAKIPLER.values():
+                r["aktif"] = yeni_durum
+            kaydet("sahte_rakipler_tumu", aktif=yeni_durum)
+            konsol(f"Tüm sahte rakipler {'BAŞLATILDI' if yeni_durum else 'DURDURULDU'}")
+            return jsonify({"tumu": yeni_durum, "sayi": len(SAHTE_RAKIPLER)})
+
+        try:
+            no = int(p["takim_numarasi"])
+        except (KeyError, TypeError, ValueError):
+            return Response("takim_numarasi gerekli", 400)
+        r = SAHTE_RAKIPLER.get(no)
+        if r is None:
+            return Response("Sahte rakip bulunamadı", 404)
+        r["aktif"] = bool(p.get("aktif", not r["aktif"]))
+        kaydet("sahte_rakip_durum", takim_numarasi=no, aktif=r["aktif"])
+        konsol(f"Sahte rakip #{no} {'VERİ POMPALIYOR' if r['aktif'] else 'DURDURULDU'}")
+        return jsonify({"takim_numarasi": no, "aktif": r["aktif"]})
+
+
+@app.post("/api/hakem/rakipler/ekle")
+@hakem_gerekli
+def hakem_rakip_ekle():
+    p = request.get_json(silent=True) or {}
+    try:
+        no = int(p["takim_numarasi"])
+        yaricap = float(p.get("yaricap_m", 180))
+        hiz = float(p.get("hiz_ms", 22))
+        irtifa = float(p.get("irtifa_m", 60))
+        faz = float(p.get("faz_derece", random.uniform(0, 360)))
+    except (KeyError, TypeError, ValueError):
+        return Response("Geçersiz rakip parametreleri", 400)
+    if no < 1 or yaricap < 10 or hiz <= 0 or irtifa < 0:
+        return Response("Rakip değerleri aralık dışında", 400)
+    with KILIT:
+        if no in TAKIMLAR:
+            return Response(f"Takım #{no} gerçek takım olarak kayıtlı", 400)
+        SAHTE_RAKIPLER[no] = {
+            "takim_numarasi": no,
+            "yaricap_m": yaricap,
+            "hiz_ms": hiz,
+            "irtifa_m": irtifa,
+            "faz_derece": faz,
+            "saat_yonunde": bool(p.get("saat_yonunde", True)),
+            "aktif": bool(p.get("aktif", True)),
+        }
+        kaydet("sahte_rakip_ekle", **SAHTE_RAKIPLER[no])
+        konsol(f"Sahte rakip #{no} eklendi (r={yaricap}m, v={hiz}m/s, alt={irtifa}m, aktif={SAHTE_RAKIPLER[no]['aktif']})")
+        return jsonify(SAHTE_RAKIPLER[no])
+
+
+@app.post("/api/hakem/rakipler/sil")
+@hakem_gerekli
+def hakem_rakip_sil():
+    p = request.get_json(silent=True) or {}
+    try:
+        no = int(p["takim_numarasi"])
+    except (KeyError, TypeError, ValueError):
+        return Response("takim_numarasi gerekli", 400)
+    with KILIT:
+        silinen = SAHTE_RAKIPLER.pop(no, None)
+        if silinen is None:
+            return Response("Sahte rakip bulunamadı", 404)
+        kaydet("sahte_rakip_sil", takim_numarasi=no)
+        konsol(f"Sahte rakip #{no} silindi")
+        return jsonify({"silindi": no})
+
+
 @app.get("/panel/durum")
 def panel_durum():
     simdi = time.time()
@@ -511,10 +600,27 @@ def panel_durum():
                 "son_hata": t["son_hata"],
                 "hata_yasi": None if t["son_hata_zamani"] is None else simdi - t["son_hata_zamani"],
             })
+        sahte_rakipler = []
+        for no in sorted(SAHTE_RAKIPLER.keys()):
+            r = SAHTE_RAKIPLER[no]
+            konum = sahte_rakip_konumu(r, simdi)
+            sahte_rakipler.append({
+                "takim_numarasi": no,
+                "aktif": bool(r.get("aktif", True)),
+                "yaricap_m": r["yaricap_m"],
+                "hiz_ms": r["hiz_ms"],
+                "irtifa": konum["iha_irtifa"],
+                "irtifa_m": konum["iha_irtifa"],
+                "enlem": konum["iha_enlem"],
+                "boylam": konum["iha_boylam"],
+                "yonelme": konum["iha_yonelme"],
+                "saat_yonunde": r["saat_yonunde"],
+            })
         return jsonify({
             "sunucu_saati": saat_metni(sunucu_saati(simdi)),
             "hss_aktif": HSS_AKTIF,
             "takimlar": takimlar,
+            "sahte_rakipler": sahte_rakipler,
             "kilitlenmeler": [dict(k, alinma=saat_metni(k["alinma"]), bitis=saat_metni(k["bitis"]))
                               for k in KILITLENMELER[-20:]][::-1],
             "kamikazeler": [dict(k, alinma=saat_metni(k["alinma"]),
@@ -581,6 +687,25 @@ PANEL_HTML = """<!doctype html>
  <button onclick="hakemGiris()">Giriş</button> <span id="hmsg" class="soluk"></span>
 </div>
 
+<h2>Sahte rakip uçaklar (veri pompalama kontrolü)</h2>
+<div class="kart">
+ <div class="satir" style="margin-bottom:10px">
+  <button onclick="rakipTumu(true)">Tümünü Başlat</button>
+  <button onclick="rakipTumu(false)">Tümünü Durdur</button>
+  <span class="soluk">| Yeni rakip:</span>
+  <input id="rno" type="number" placeholder="Takım No" value="104" style="width:82px">
+  <input id="ryar" type="number" placeholder="Yarıçap m" value="200" style="width:82px">
+  <input id="rhiz" type="number" placeholder="Hız m/s" value="24" style="width:76px">
+  <input id="rirt" type="number" placeholder="İrtifa m" value="55" style="width:76px">
+  <label class="soluk"><input id="ryon" type="checkbox" checked style="width:auto"> Saat yönü</label>
+  <button onclick="rakipEkle()">Rakip Ekle</button>
+  <span id="rmsg" class="soluk"></span>
+ </div>
+ <table><thead><tr>
+  <th>Takım</th><th>Akış Durumu</th><th>Konum</th><th>İrtifa</th><th>Hız</th><th>Yönelme</th><th>Yarıçap</th><th>Kontrol</th>
+ </tr></thead><tbody id="rakipler"></tbody></table>
+</div>
+
 <h2>Kilitlenme bildirimleri</h2>
 <div class="kart"><table><thead><tr><th>Alındı</th><th>Takım</th><th>Kilitlenme bitişi</th><th>Otonom</th></tr></thead><tbody id="kilit"></tbody></table></div>
 
@@ -606,6 +731,14 @@ async function yenile(){
     <td>${t.otonom??'-'}</td><td>${t.kilitlenme??'-'}</td>
     <td>${t.enlem==null?'-':f(t.enlem,6)+', '+f(t.boylam,6)}</td><td>${f(t.irtifa)}</td>
     <td>${f(t.batarya,0)}</td><td>${esc(t.gps)}</td><td>${hata}</td></tr>`}).join('');
+  document.getElementById('rakipler').innerHTML=(d.sahte_rakipler||[]).map(r=>{
+   const dur=r.aktif?'<span class="iyi">POMPALIYOR</span>':'<span class="kotu">DURDURULDU</span>';
+   const btn=r.aktif?`<button onclick="rakipDurum(${r.takim_numarasi},false)">Durdur</button>`
+                    :`<button onclick="rakipDurum(${r.takim_numarasi},true)">Başlat</button>`;
+   return `<tr><td>#${r.takim_numarasi}</td><td>${dur}</td><td>${f(r.enlem,6)}, ${f(r.boylam,6)}</td>
+    <td>${f(r.irtifa,1)} m</td><td>${f(r.hiz_ms,1)} m/s</td><td>${f(r.yonelme,1)}°</td>
+    <td>${f(r.yaricap_m,0)} m</td><td>${btn} <button onclick="rakipSil(${r.takim_numarasi})">Sil</button></td></tr>`;}).join('')
+    ||'<tr><td colspan=8 class="soluk">Sahte rakip yok</td></tr>';
   document.getElementById('kilit').innerHTML=d.kilitlenmeler.map(k=>
    `<tr><td>${k.alinma}</td><td>${k.takim}</td><td>${k.bitis}</td><td>${k.otonom}</td></tr>`).join('')||'<tr><td colspan=4 class="soluk">Henüz yok</td></tr>';
   document.getElementById('kami').innerHTML=d.kamikazeler.map(k=>
@@ -622,6 +755,32 @@ async function hss(aktif){
  const r=await fetch('/api/hakem/hss',{method:'POST',headers:{'Content-Type':'application/json'},
   body:JSON.stringify({aktif})});
  hmsg.textContent=r.status==200?'':(r.status==401?'Önce hakem girişi yapın':'Yetki yok ('+r.status+')');
+ yenile();
+}
+async function rakipDurum(no,aktif){
+ const r=await fetch('/api/hakem/rakipler/durum',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({takim_numarasi:no,aktif})});
+ rmsg.textContent=r.status==200?('#'+no+(aktif?' başlatıldı':' durduruldu')):(r.status==401?'Önce hakem girişi yapın':'Hata ('+r.status+')');
+ yenile();
+}
+async function rakipTumu(aktif){
+ const r=await fetch('/api/hakem/rakipler/durum',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({tumu:aktif})});
+ rmsg.textContent=r.status==200?(aktif?'Tümü başlatıldı':'Tümü durduruldu'):(r.status==401?'Önce hakem girişi yapın':'Hata ('+r.status+')');
+ yenile();
+}
+async function rakipEkle(){
+ const r=await fetch('/api/hakem/rakipler/ekle',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({takim_numarasi:+rno.value,yaricap_m:+ryar.value,hiz_ms:+rhiz.value,
+   irtifa_m:+rirt.value,saat_yonunde:ryon.checked,aktif:true})});
+ rmsg.textContent=r.status==200?('Rakip #'+rno.value+' eklendi'):(r.status==401?'Önce hakem girişi yapın':await r.text());
+ if(r.status==200){rno.value=+rno.value+1;}
+ yenile();
+}
+async function rakipSil(no){
+ const r=await fetch('/api/hakem/rakipler/sil',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({takim_numarasi:no})});
+ rmsg.textContent=r.status==200?('Rakip #'+no+' silindi'):(r.status==401?'Önce hakem girişi yapın':'Hata ('+r.status+')');
  yenile();
 }
 yenile(); setInterval(yenile,1000);
@@ -650,7 +809,7 @@ def main():
     konsol(f"Test sunucusu başlıyor: http://{host}:{port}  (panel: /panel)")
     konsol(f"Kayıt dosyası: {dosya}")
     konsol(f"Takımlar: {[t['kadi'] for t in AYAR['takimlar']]}  "
-           f"Sahte rakip: {len(AYAR.get('sahte_rakipler', []))}  "
+           f"Sahte rakip: {len(SAHTE_RAKIPLER)}  "
            f"IP kontrolü: {'açık' if AYAR.get('ip_kontrolu') else 'kapalı'}")
 
     try:
