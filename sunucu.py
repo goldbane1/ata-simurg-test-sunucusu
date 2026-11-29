@@ -577,6 +577,39 @@ def hakem_rakip_sil():
         return jsonify({"silindi": no})
 
 
+@app.post("/api/hakem/saha_merkezi")
+@hakem_gerekli
+def hakem_saha_merkezi():
+    p = request.get_json(silent=True) or {}
+    try:
+        enlem = float(p["enlem"])
+        boylam = float(p["boylam"])
+    except (KeyError, TypeError, ValueError):
+        return Response("enlem ve boylam gerekli", 400)
+    if not (sayi_mi(enlem) and sayi_mi(boylam) and -90 <= enlem <= 90 and -180 <= boylam <= 180):
+        return Response("Geçersiz koordinat aralığı", 400)
+    qr_hss_tasi = bool(p.get("qr_hss_tasi", True))
+    with KILIT:
+        eski_enlem, eski_boylam = AYAR["saha_merkezi"]
+        d_enlem = enlem - eski_enlem
+        d_boylam = boylam - eski_boylam
+        AYAR["saha_merkezi"] = [round(enlem, 7), round(boylam, 7)]
+        if qr_hss_tasi and (d_enlem != 0 or d_boylam != 0):
+            if isinstance(AYAR.get("qr"), dict):
+                AYAR["qr"]["enlem"] = round(float(AYAR["qr"]["enlem"]) + d_enlem, 7)
+                AYAR["qr"]["boylam"] = round(float(AYAR["qr"]["boylam"]) + d_boylam, 7)
+            for h in AYAR.get("hss", []):
+                h["enlem"] = round(float(h["enlem"]) + d_enlem, 7)
+                h["boylam"] = round(float(h["boylam"]) + d_boylam, 7)
+        kaydet("saha_merkezi", enlem=enlem, boylam=boylam, qr_hss_tasi=qr_hss_tasi)
+        konsol(f"Saha merkezi güncellendi -> {enlem:.6f}, {boylam:.6f} (qr_hss_tasi={qr_hss_tasi})")
+        return jsonify({
+            "saha_merkezi": AYAR["saha_merkezi"],
+            "qr": AYAR.get("qr"),
+            "hss_sayisi": len(AYAR.get("hss", [])),
+        })
+
+
 @app.get("/panel/durum")
 def panel_durum():
     simdi = time.time()
@@ -619,6 +652,7 @@ def panel_durum():
         return jsonify({
             "sunucu_saati": saat_metni(sunucu_saati(simdi)),
             "hss_aktif": HSS_AKTIF,
+            "saha_merkezi": list(AYAR["saha_merkezi"]),
             "takimlar": takimlar,
             "sahte_rakipler": sahte_rakipler,
             "kilitlenmeler": [dict(k, alinma=saat_metni(k["alinma"]), bitis=saat_metni(k["bitis"]))
@@ -687,6 +721,16 @@ PANEL_HTML = """<!doctype html>
  <button onclick="hakemGiris()">Giriş</button> <span id="hmsg" class="soluk"></span>
 </div>
 
+<h2>Saha merkezi (uçuş koordinatı)</h2>
+<div class="kart satir">
+ Aktif merkez: <b id="saha">-</b>
+ <input id="senl" type="number" step="0.0001" placeholder="Enlem" style="width:110px">
+ <input id="sboy" type="number" step="0.0001" placeholder="Boylam" style="width:110px">
+ <label class="soluk"><input id="stasi" type="checkbox" checked style="width:auto"> QR &amp; HSS'yi de taşı</label>
+ <button onclick="sahaUygula()">Merkezi Uygula</button>
+ <span id="smsg" class="soluk"></span>
+</div>
+
 <h2>Sahte rakip uçaklar (veri pompalama kontrolü)</h2>
 <div class="kart">
  <div class="satir" style="margin-bottom:10px">
@@ -720,6 +764,11 @@ async function yenile(){
   const d=await (await fetch('/panel/durum')).json();
   document.getElementById('saat').textContent=d.sunucu_saati;
   document.getElementById('hss').innerHTML=d.hss_aktif?'<span class="uyari">AKTİF</span>':'kapalı';
+  if(d.saha_merkezi){
+   document.getElementById('saha').textContent=f(d.saha_merkezi[0],6)+', '+f(d.saha_merkezi[1],6);
+   if(!senl.value && document.activeElement!==senl){senl.value=d.saha_merkezi[0];}
+   if(!sboy.value && document.activeElement!==sboy){sboy.value=d.saha_merkezi[1];}
+  }
   document.getElementById('takimlar').innerHTML=d.takimlar.map(t=>{
    const yas=t.yas==null?'<span class="soluk">hiç</span>':
      `<span class="${t.yas>1?'kotu':'iyi'}">${f(t.yas,1)} sn önce</span>`;
@@ -781,6 +830,12 @@ async function rakipSil(no){
  const r=await fetch('/api/hakem/rakipler/sil',{method:'POST',headers:{'Content-Type':'application/json'},
   body:JSON.stringify({takim_numarasi:no})});
  rmsg.textContent=r.status==200?('Rakip #'+no+' silindi'):(r.status==401?'Önce hakem girişi yapın':'Hata ('+r.status+')');
+ yenile();
+}
+async function sahaUygula(){
+ const r=await fetch('/api/hakem/saha_merkezi',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({enlem:+senl.value,boylam:+sboy.value,qr_hss_tasi:stasi.checked})});
+ smsg.textContent=r.status==200?('Merkez güncellendi: '+senl.value+', '+sboy.value):(r.status==401?'Önce hakem girişi yapın':await r.text());
  yenile();
 }
 yenile(); setInterval(yenile,1000);
