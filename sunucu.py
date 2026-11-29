@@ -577,6 +577,21 @@ def hakem_rakip_sil():
         return jsonify({"silindi": no})
 
 
+def _saha_merkezini_guncelle(enlem, boylam, qr_hss_tasi=True):
+    """KILIT altinda cagirilir: saha merkezini ve istege bagli QR/HSS'yi goreli ofsetle tasir."""
+    eski_enlem, eski_boylam = AYAR["saha_merkezi"]
+    d_enlem = enlem - eski_enlem
+    d_boylam = boylam - eski_boylam
+    AYAR["saha_merkezi"] = [round(enlem, 7), round(boylam, 7)]
+    if qr_hss_tasi and (d_enlem != 0 or d_boylam != 0):
+        if isinstance(AYAR.get("qr"), dict):
+            AYAR["qr"]["enlem"] = round(float(AYAR["qr"]["enlem"]) + d_enlem, 7)
+            AYAR["qr"]["boylam"] = round(float(AYAR["qr"]["boylam"]) + d_boylam, 7)
+        for h in AYAR.get("hss", []):
+            h["enlem"] = round(float(h["enlem"]) + d_enlem, 7)
+            h["boylam"] = round(float(h["boylam"]) + d_boylam, 7)
+
+
 @app.post("/api/hakem/saha_merkezi")
 @hakem_gerekli
 def hakem_saha_merkezi():
@@ -590,20 +605,63 @@ def hakem_saha_merkezi():
         return Response("Geçersiz koordinat aralığı", 400)
     qr_hss_tasi = bool(p.get("qr_hss_tasi", True))
     with KILIT:
-        eski_enlem, eski_boylam = AYAR["saha_merkezi"]
-        d_enlem = enlem - eski_enlem
-        d_boylam = boylam - eski_boylam
-        AYAR["saha_merkezi"] = [round(enlem, 7), round(boylam, 7)]
-        if qr_hss_tasi and (d_enlem != 0 or d_boylam != 0):
-            if isinstance(AYAR.get("qr"), dict):
-                AYAR["qr"]["enlem"] = round(float(AYAR["qr"]["enlem"]) + d_enlem, 7)
-                AYAR["qr"]["boylam"] = round(float(AYAR["qr"]["boylam"]) + d_boylam, 7)
-            for h in AYAR.get("hss", []):
-                h["enlem"] = round(float(h["enlem"]) + d_enlem, 7)
-                h["boylam"] = round(float(h["boylam"]) + d_boylam, 7)
+        _saha_merkezini_guncelle(enlem, boylam, qr_hss_tasi=qr_hss_tasi)
         kaydet("saha_merkezi", enlem=enlem, boylam=boylam, qr_hss_tasi=qr_hss_tasi)
         konsol(f"Saha merkezi güncellendi -> {enlem:.6f}, {boylam:.6f} (qr_hss_tasi={qr_hss_tasi})")
         return jsonify({
+            "saha_merkezi": AYAR["saha_merkezi"],
+            "qr": AYAR.get("qr"),
+            "hss_sayisi": len(AYAR.get("hss", [])),
+        })
+
+
+@app.post("/api/hakem/saha_merkezi/ihaya_tasi")
+@hakem_gerekli
+def hakem_saha_merkezi_ihaya_tasi():
+    p = request.get_json(silent=True) or {}
+    qr_hss_tasi = bool(p.get("qr_hss_tasi", True))
+    istenen_no = p.get("takim_numarasi")
+    with KILIT:
+        hedef = None
+        if istenen_no is not None:
+            try:
+                no = int(istenen_no)
+            except (TypeError, ValueError):
+                return Response("Geçersiz takim_numarasi", 400)
+            t = TAKIMLAR.get(no)
+            if t is None:
+                return Response(f"Takım #{no} bulunamadı", 404)
+            tel = t["son_telemetri"]
+            if tel is None or (float(tel["iha_enlem"]) == 0.0 and float(tel["iha_boylam"]) == 0.0):
+                return Response(f"Takım #{no} henüz geçerli GPS telemetrisi göndermedi", 400)
+            hedef = t
+        else:
+            adaylar = [
+                t for t in TAKIMLAR.values()
+                if t["son_telemetri"] is not None
+                and not (float(t["son_telemetri"]["iha_enlem"]) == 0.0 and float(t["son_telemetri"]["iha_boylam"]) == 0.0)
+            ]
+            if not adaylar:
+                return Response("Henüz geçerli GPS telemetrisi gönderen takım yok", 400)
+            hedef = max(adaylar, key=lambda x: x["son_telemetri_zamani"] or 0.0)
+
+        enlem = float(hedef["son_telemetri"]["iha_enlem"])
+        boylam = float(hedef["son_telemetri"]["iha_boylam"])
+        _saha_merkezini_guncelle(enlem, boylam, qr_hss_tasi=qr_hss_tasi)
+        kaydet(
+            "saha_merkezi_ihaya_tasi",
+            takim_numarasi=hedef["takim_numarasi"],
+            enlem=enlem,
+            boylam=boylam,
+            qr_hss_tasi=qr_hss_tasi,
+        )
+        konsol(
+            f"Saha merkezi Takım #{hedef['takim_numarasi']} ({hedef['kadi']}) GPS konumuna taşındı -> "
+            f"{enlem:.6f}, {boylam:.6f} (qr_hss_tasi={qr_hss_tasi})"
+        )
+        return jsonify({
+            "takim_numarasi": hedef["takim_numarasi"],
+            "kadi": hedef["kadi"],
             "saha_merkezi": AYAR["saha_merkezi"],
             "qr": AYAR.get("qr"),
             "hss_sayisi": len(AYAR.get("hss", [])),
@@ -721,13 +779,14 @@ PANEL_HTML = """<!doctype html>
  <button onclick="hakemGiris()">Giriş</button> <span id="hmsg" class="soluk"></span>
 </div>
 
-<h2>Saha merkezi (uçuş koordinatı)</h2>
+ <h2>Saha merkezi (uçuş koordinatı)</h2>
 <div class="kart satir">
  Aktif merkez: <b id="saha">-</b>
  <input id="senl" type="number" step="0.0001" placeholder="Enlem" style="width:110px">
  <input id="sboy" type="number" step="0.0001" placeholder="Boylam" style="width:110px">
  <label class="soluk"><input id="stasi" type="checkbox" checked style="width:auto"> QR &amp; HSS'yi de taşı</label>
  <button onclick="sahaUygula()">Merkezi Uygula</button>
+ <button onclick="sahaIhayaTasi()" title="Canlı GPS telemetrisi gönderen İHA'nın konumunu saha merkezi yapar">İHA Konumuna Taşı</button>
  <span id="smsg" class="soluk"></span>
 </div>
 
@@ -836,6 +895,21 @@ async function sahaUygula(){
  const r=await fetch('/api/hakem/saha_merkezi',{method:'POST',headers:{'Content-Type':'application/json'},
   body:JSON.stringify({enlem:+senl.value,boylam:+sboy.value,qr_hss_tasi:stasi.checked})});
  smsg.textContent=r.status==200?('Merkez güncellendi: '+senl.value+', '+sboy.value):(r.status==401?'Önce hakem girişi yapın':await r.text());
+ yenile();
+}
+async function sahaIhayaTasi(takimNo=null){
+ const body={qr_hss_tasi:stasi.checked};
+ if(takimNo!=null){body.takim_numarasi=takimNo;}
+ const r=await fetch('/api/hakem/saha_merkezi/ihaya_tasi',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify(body)});
+ if(r.status==200){
+  const j=await r.json();
+  senl.value=j.saha_merkezi[0];
+  sboy.value=j.saha_merkezi[1];
+  smsg.textContent='Takım #'+j.takim_numarasi+' GPS konumuna taşındı: '+j.saha_merkezi[0]+', '+j.saha_merkezi[1];
+ }else{
+  smsg.textContent=r.status==401?'Önce hakem girişi yapın':await r.text();
+ }
  yenile();
 }
 yenile(); setInterval(yenile,1000);
